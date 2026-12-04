@@ -15,7 +15,7 @@ class Seq2seqLSTMBahdanau(nn.Module):
     ):
         super().__init__()
 
-        assert n_encoder == n_encoder, "Khởi tạo decoder từ encoder cần số lớp bằng nhau"
+        assert n_encoder == n_decoder, "Khởi tạo decoder từ encoder cần số lớp bằng nhau"
 
         self.vocab = vocab
         self.d_model = d_model
