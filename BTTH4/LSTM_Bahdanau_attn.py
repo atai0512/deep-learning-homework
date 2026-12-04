@@ -1,10 +1,11 @@
 import torch
 import torch.nn as nn
-from typing import Tuple
+from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
+# from typing import Tuple
 
 from vocab import Vocab
 
-class Seq2seqLSTM(nn.Module):
+class Seq2seqLSTMBahdanau(nn.Module):
     def __init__(self, 
                  d_model: int, 
                  n_encoder: int, 
@@ -14,7 +15,10 @@ class Seq2seqLSTM(nn.Module):
     ):
         super().__init__()
 
+        assert n_encoder == n_encoder, "Khởi tạo decoder từ encoder cần số lớp bằng nhau"
+
         self.vocab = vocab
+        self.d_model = d_model
         self.n_encoder = n_encoder
         self.n_decoder = n_decoder
 
@@ -23,135 +27,117 @@ class Seq2seqLSTM(nn.Module):
             embedding_dim=d_model, 
             padding_idx=vocab.pad_idx
         )
+        self.tgt_embedding = nn.Embedding(
+            num_embeddings=vocab.total_tgt_tokens,
+            embedding_dim=d_model,
+            padding_idx=vocab.pad_idx
+        )
         
         self.encoder = nn.LSTM(
-            input_size = d_model, 
+            input_size=d_model, 
             hidden_size=d_model, 
             num_layers=n_encoder, 
             batch_first=True,
-            dropout=dropout,
+            dropout=dropout if n_encoder > 1 else 0.0,
             bidirectional=True
         )
 
-        self.tgt_embedding = nn.Embedding(
-            num_embeddings=vocab.total_tgt_tokens, 
-            embedding_dim=2*d_model, 
-            padding_idx=vocab.pad_idx
-        )
+        # self.attn_weights = nn.Linear(
+        #     in_features=4*d_model,
+        #     out_features=1
+        # )
 
-        self.attn_weights = nn.Linear(
-            in_features=4*d_model,
-            out_features=1
-        )
+        self.bridge_h = nn.Linear(2 * d_model, d_model)
+        self.bridge_c = nn.Linear(2 * d_model, d_model)
+
+        self.attn_query = nn.Linear(d_model, d_model)
+        self.attn_key = nn.Linear(2 * d_model, d_model, bias=False)
+        self.attn_v = nn.Linear(d_model, 1, bias=False)
 
         self.decoder = nn.LSTM(
-            input_size=2*d_model,
-            hidden_size=2*d_model,
+            input_size=3*d_model,
+            hidden_size=d_model,
             num_layers=n_decoder, 
             batch_first=True,
-            dropout=dropout,
-            bidirectional=False
+            dropout=dropout if n_decoder > 1 else 0.0
         )
+
+        self.dropout = nn.Dropout(dropout)
         
         self.output_head = nn.Linear(
-            in_features=2*d_model,
+            in_features=3*d_model,
             out_features=vocab.total_tgt_tokens
         )
         self.loss = nn.CrossEntropyLoss(ignore_index=vocab.pad_idx)
 
-    def forward(self, x: torch.Tensor, y: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        self.train()
-        embedded_x = self.src_embedding(x)
-        bs, l, dim = embedded_x.shape
-        
-        hidden_states = []
-        for ith in range(l):
-            _, (hidden_state, _) = self.encoder(embedded_x[:, ith].unsqueeze(1))
-            hidden_state = hidden_state.reshape(self.n_encoder, 2, bs, -1) # (layers, 2, bs, dim)
-            hidden_state = hidden_state.permute(0, 2, 1, -1).reshape(self.n_encoder, bs, 1, -1) # (layers, bs, 2, dim) -> (layers, bs, 1, 2*dim)
-            hidden_states.append(hidden_state)
+    def encode(self, x: torch.Tensor):
+        bs, src_len = x.shape
+        mask = x != self.vocab.pad_idx
+        lengths = mask.sum(dim=1).cpu()
 
-        # teacher-forcing mechanism
-        enc_hidden_states: torch.Tensor = torch.cat(hidden_states, dim=2) # (layers, bs, l, 2*dim)
-        enc_hidden_states = enc_hidden_states[:self.n_decoder]
-        _, tgt_len = y.shape
-        dec_hidden_state = torch.zeros((self.n_decoder, bs, 2*dim)).to(x.device)
+        emb = self.dropout(self.src_embedding(x))
+        packed = pack_padded_sequence(emb, lengths, batch_first=True, enforce_sorted=False)
+        packed_out, (h, c) = self.encoder(packed)
+        enc_out, _ = pad_packed_sequence(packed_out, batch_first=True, total_length=src_len)
+
+        def merge(s: torch.Tensor, bridge: nn.Linear) -> torch.Tensor:
+            s = s.view(self.n_encoder, 2, bs, self.d_model)
+            s = torch.cat([s[:, 0], s[:, 1]], dim=-1)
+            return torch.tanh(bridge(s)).contiguous()
+
+        state = (merge(h, self.bridge_h), merge(c, self.bridge_c))
+        return enc_out, state, mask
+
+    def attend(self, query: torch.Tensor, enc_out: torch.Tensor, keys: torch.tensor, mask: torch.Tensor) -> torch.Tensor:
+        energy = torch.tanh(keys + self.attn_query(query).unsqueeze(1))
+        scores = self.attn_v(energy).squeeze(-1)
+        scores = scores.masked_fill(~mask, float("-inf"))
+        weights = torch.softmax(scores, dim=-1)
+        return torch.bmm(weights.unsqueeze(1), enc_out)
+
+    def decode_step(self, y_t: torch.Tensor, state, enc_out, keys, mask):
+        h, c = state
+        emb = self.dropout(self.tgt_embedding(y_t))
+        ctx = self.attend(h[-1], enc_out, keys, mask)
+        out, (h, c) = self.decoder(torch.cat([emb, ctx], dim=-1), (h, c))
+        feat = self.dropout(torch.cat([out, ctx], dim=-1))
+        logit = self.output_head(feat).squeeze(1)
+        return logit, (h, c)
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        enc_out, state, mask = self.encode(x)
+        keys = self.attn_key(enc_out)
+
         logits = []
-        for ith in range(tgt_len):
-            y_ith = y[:, ith].unsqueeze(-1)
-            dec_hidden_state = self.forward_step(y_ith, enc_hidden_states, dec_hidden_state)
-            # get the last hidden states
-            last_hidden_states = dec_hidden_state[-1] # (bs, dim)
-            logit = self.output_head(last_hidden_states)
-            logits.append(logit.unsqueeze(1))
-        
-        logits = torch.cat(logits, dim=1)
-        
-        loss = self.loss(logits.reshape(-1, self.vocab.total_tgt_tokens), y.reshape(-1, ))
+        for t in range(y.size(1) - 1):
+            logit, state = self.decode_step(y[:, t:t + 1], state, enc_out, keys, mask)
+            logits.append(logit)
+        logits = torch.stack(logits, dim=1)
 
-        return loss
-    
-    def aligning(self, query: torch.Tensor, k_v: torch.Tensor):
-        '''
-            query: (layers, bs, dim)
-            k_v: (layers, bs, len, dim)
-        '''
-        _, _, l, _ = k_v.shape
-        query = query.unsqueeze(2).repeat(1, 1, l, 1) # (layers, bs, len, dim)
-
-        a = self.attn_weights(
-            torch.cat([query, k_v], dim=-1)
-        ) # (layers, bs, len, 1)
-        a = nn.functional.softmax(a, dim=-2) # (layers, bs, len, 1)
-        cell_mem = (a * k_v).sum(-2) # (layers, bs, dim)
-
-        return cell_mem
-    
-    def forward_step(
-            self, 
-            input_ids: torch.Tensor, 
-            enc_hidden_states: torch.Tensor,
-            dec_hidden_state: torch.Tensor
-        ):
-
-        embedded_input = self.tgt_embedding(input_ids)
-        cell_mem = self.aligning(dec_hidden_state, enc_hidden_states) # (layers, bs, dim)
-        _, (dec_hidden_state, cell_mem) = self.decoder(embedded_input, (dec_hidden_state, cell_mem))
-
-        return dec_hidden_state.contiguous()
-
-    def predict(self, x: torch.Tensor):
+        return self.loss(
+            logits.reshape(-1, self.vocab.total_tgt_tokens),
+            y[:, 1:].reshape(-1),
+        )
+    @torch.no_grad()
+    def predict(self, x: torch.Tensor, max_len: int = 100) -> torch.Tensor:
         self.eval()
-        embedded_x = self.src_embedding(x)
-        bs, l, _ = embedded_x.shape
-        
-        hidden_states = []
-        for ith in range(l):
-            _, (hidden_state, _) = self.encoder(embedded_x[:, ith].unsqueeze(1))
-            hidden_state = hidden_state.reshape(self.n_encoder, 2, bs, -1) # (layers, 2, bs, dim)
-            hidden_state = hidden_state.permute(0, 2, 1, -1).reshape(self.n_encoder, bs, 1, -1) # (layers, bs, 2, dim) -> (layers, bs, 1, 2*dim)
-            hidden_states.append(hidden_state)
+        bs = x.size(0)
+        enc_out, state, mask = self.encode(x)
+        keys = self.attn_key(enc_out)
 
-        enc_hidden_states: torch.Tensor = torch.cat(hidden_states, dim=2) # (layers, bs, l, 2*dim)
-        enc_hidden_states = enc_hidden_states[:self.n_decoder]
-        y_ith = torch.zeros(bs, ).fill_(self.vocab.bos_idx).long().to(x.device) # (bs, 1)
-        mark_eos = torch.zeros_like(y_ith).bool()
+        y = torch.full((bs, 1), self.vocab.bos_idx, dtype=torch.long, device=x.device)
+        finished = torch.zeros(bs, dtype=torch.bool, device=x.device)
         outputs = []
-        while True:
-            dec_hidden_state = self.forward_step(y_ith, enc_hidden_states, dec_hidden_state)
-            # get the last hidden states
-            last_hidden_states = dec_hidden_state[-1] # (bs, dim)
-            logit = self.output_head(last_hidden_states)
-            
-            y_ith = logit.argmax(dim=-1).long() # (bs, )
-            mark_eos = (y_ith == self.vocab.eos_idx)
-            
-            if all(mark_eos.tolist()):
+
+        for _ in range(max_len):
+            logit, state = self.decode_step(y, state, enc_out, keys, mask)
+            nxt = logit.argmax(dim=-1).masked_fill(finished, self.vocab.pad_idx)
+
+            outputs.append(nxt.unsqueeze(1))
+            finished = finished | (nxt == self.vocab.eos_idx)
+            y = nxt.unsqueeze(1)
+
+            if finished.all():
                 break
 
-            outputs.append(y_ith.unsqueeze(-1))
-
-        outputs = torch.cat(outputs, dim=-1)
-        
-        return outputs # (bs, length)
-
+        return torch.cat(outputs, dim=1)
